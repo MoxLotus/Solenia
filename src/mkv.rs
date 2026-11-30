@@ -5,11 +5,23 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use thiserror::Error;
 
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
+
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TrackKind {
     Video,
     Audio,
     Subtitles,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum FilenameEdge {
+    Beginning,
+    End,
 }
 
 impl TrackKind {
@@ -70,7 +82,9 @@ pub struct Track {
 pub struct MediaFile {
     pub path: PathBuf,
     pub output_name: String,
+    pub filename_width: Option<f32>,
     pub tracks: Vec<Track>,
+    pub chapter_entries: usize,
     pub enabled: bool,
 }
 
@@ -82,11 +96,13 @@ impl MediaFile {
             .nth(ordinal)
     }
 
-    pub fn track_counts(&self) -> String {
-        let video = self.count(TrackKind::Video);
-        let audio = self.count(TrackKind::Audio);
-        let subtitles = self.count(TrackKind::Subtitles);
-        format!("V {video} / A {audio} / S {subtitles}")
+    pub fn track_counts(&self) -> [usize; 4] {
+        [
+            self.count(TrackKind::Video),
+            self.count(TrackKind::Audio),
+            self.count(TrackKind::Subtitles),
+            self.chapter_entries,
+        ]
     }
 
     fn count(&self, kind: TrackKind) -> usize {
@@ -177,6 +193,14 @@ pub enum MkvError {
 #[derive(Debug, Deserialize)]
 struct Identification {
     tracks: Vec<IdentifiedTrack>,
+    #[serde(default)]
+    chapters: Vec<IdentifiedChapters>,
+}
+
+#[derive(Debug, Deserialize)]
+struct IdentifiedChapters {
+    #[serde(default)]
+    num_entries: usize,
 }
 
 #[derive(Debug, Deserialize)]
@@ -226,7 +250,7 @@ pub fn find_mkvmerge() -> Option<PathBuf> {
 }
 
 pub fn validate_mkvmerge(path: &Path) -> Result<(), MkvError> {
-    let output = Command::new(path)
+    let output = mkvmerge_command(path)
         .arg("-V")
         .output()
         .map_err(|error| MkvError::Launch(error.to_string()))?;
@@ -256,7 +280,7 @@ pub fn find_mkv_files(folder: &Path) -> std::io::Result<Vec<PathBuf>> {
 
 pub fn probe_file(mkvmerge_path: &Path, path: &Path) -> Result<MediaFile, (PathBuf, String)> {
     let result = (|| -> Result<MediaFile, MkvError> {
-        let output = Command::new(mkvmerge_path)
+        let output = mkvmerge_command(mkvmerge_path)
             .arg("-J")
             .arg(path)
             .output()
@@ -290,7 +314,13 @@ pub fn probe_file(mkvmerge_path: &Path, path: &Path) -> Result<MediaFile, (PathB
                 .unwrap_or_default()
                 .to_string_lossy()
                 .into_owned(),
+            filename_width: None,
             tracks,
+            chapter_entries: identification
+                .chapters
+                .iter()
+                .map(|chapters| chapters.num_entries)
+                .sum(),
             enabled: true,
         })
     })();
@@ -340,6 +370,75 @@ pub fn normalized_output_name(name: &str) -> String {
     }
 }
 
+pub fn remove_filename_character(name: &str, edge: FilenameEdge) -> String {
+    let path = Path::new(name.trim());
+    let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+    let extension = path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .map(|extension| format!(".{extension}"))
+        .unwrap_or_default();
+    let mut characters: Vec<_> = stem.chars().collect();
+    match edge {
+        FilenameEdge::Beginning if !characters.is_empty() => {
+            characters.remove(0);
+        }
+        FilenameEdge::End if !characters.is_empty() => {
+            characters.pop();
+        }
+        _ => {}
+    }
+    format!("{}{extension}", characters.into_iter().collect::<String>())
+}
+
+pub fn replace_filename_character(name: &str, from: &str, to: &str) -> String {
+    transform_filename_stem(name, |stem| stem.replace(from, to))
+}
+
+pub fn insert_into_filename(name: &str, inserted: &str, position: usize) -> String {
+    transform_filename_stem(name, |stem| {
+        let mut characters: Vec<_> = stem.chars().collect();
+        characters.splice(
+            position.min(characters.len())..position.min(characters.len()),
+            inserted.chars(),
+        );
+        characters.into_iter().collect()
+    })
+}
+
+pub fn title_case_filename(name: &str) -> String {
+    transform_filename_stem(name, |stem| {
+        let mut capitalize = true;
+        stem.chars()
+            .flat_map(|character| {
+                if character.is_alphanumeric() {
+                    let transformed: String = if capitalize {
+                        character.to_uppercase().collect()
+                    } else {
+                        character.to_lowercase().collect()
+                    };
+                    capitalize = false;
+                    transformed.chars().collect::<Vec<_>>()
+                } else {
+                    capitalize = true;
+                    vec![character]
+                }
+            })
+            .collect()
+    })
+}
+
+fn transform_filename_stem(name: &str, transform: impl FnOnce(&str) -> String) -> String {
+    let path = Path::new(name.trim());
+    let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+    let extension = path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .map(|extension| format!(".{extension}"))
+        .unwrap_or_default();
+    format!("{}{extension}", transform(&stem))
+}
+
 pub fn output_path(folder: &Path, name: &str) -> Result<PathBuf, MkvError> {
     let trimmed = name.trim();
     if trimmed.is_empty() {
@@ -377,6 +476,7 @@ pub fn build_mux_args(
         }
     }
 
+    // Chapters are copied from the source by default; passing --no-chapters disables them.
     args.push(file.path.as_os_str().to_owned());
     args
 }
@@ -425,7 +525,7 @@ pub fn mux_file(
         std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
     }
 
-    let command_output = Command::new(mkvmerge_path)
+    let command_output = mkvmerge_command(mkvmerge_path)
         .args(build_mux_args(file, output, selections))
         .output()
         .map_err(|error| error.to_string())?;
@@ -434,6 +534,13 @@ pub fn mux_file(
     } else {
         Err(command_error(&command_output.stderr))
     }
+}
+
+fn mkvmerge_command(path: &Path) -> Command {
+    let mut command = Command::new(path);
+    #[cfg(windows)]
+    command.creation_flags(CREATE_NO_WINDOW);
+    command
 }
 
 fn max_track_count(files: &[MediaFile], kind: TrackKind) -> usize {
@@ -474,6 +581,7 @@ mod tests {
         MediaFile {
             path: PathBuf::from(r"C:\Input\episode.mkv"),
             output_name: "episode.mkv".to_owned(),
+            filename_width: None,
             tracks: vec![
                 Track {
                     id: 0,
@@ -504,6 +612,7 @@ mod tests {
                     name: None,
                 },
             ],
+            chapter_entries: 0,
             enabled: true,
         }
     }
@@ -562,10 +671,62 @@ mod tests {
     }
 
     #[test]
+    fn removes_filename_characters_without_changing_extension() {
+        assert_eq!(
+            remove_filename_character("episode.mkv", FilenameEdge::Beginning),
+            "pisode.mkv"
+        );
+        assert_eq!(
+            remove_filename_character("episode.mkv", FilenameEdge::End),
+            "episod.mkv"
+        );
+    }
+
+    #[test]
+    fn transforms_filename_stems_without_changing_extensions() {
+        assert_eq!(
+            replace_filename_character("foo_bar.mkv", "_", " "),
+            "foo bar.mkv"
+        );
+        assert_eq!(
+            insert_into_filename("episode.mkv", " S01", 7),
+            "episode S01.mkv"
+        );
+        assert_eq!(
+            title_case_filename("the LORD of the.rings.MKV",),
+            "The Lord Of The.Rings.MKV"
+        );
+    }
+
+    #[test]
+    fn mux_command_uses_the_edited_output_path() {
+        let mut file = sample_file();
+        file.output_name = "renamed episode.mkv".to_owned();
+        let output = output_path(Path::new(r"C:\Output"), &file.output_name).unwrap();
+        let selections = TrackSelections::from_files(std::slice::from_ref(&file), true);
+
+        let args = build_mux_args(&file, &output, &selections);
+
+        assert_eq!(args[0], OsString::from("-o"));
+        assert_eq!(args[1], OsString::from(r"C:\Output\renamed episode.mkv"));
+    }
+
+    #[test]
     fn reports_when_no_selected_tracks_exist() {
         let file = sample_file();
         let selections = TrackSelections::from_files(std::slice::from_ref(&file), false);
 
         assert!(!has_selected_tracks(&file, &selections));
+    }
+
+    #[test]
+    fn does_not_disable_source_chapters() {
+        let mut file = sample_file();
+        file.chapter_entries = 4;
+        let selections = TrackSelections::from_files(std::slice::from_ref(&file), true);
+
+        let args = build_mux_args(&file, Path::new("out.mkv"), &selections);
+
+        assert!(!args.contains(&OsString::from("--no-chapters")));
     }
 }

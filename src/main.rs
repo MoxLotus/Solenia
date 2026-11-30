@@ -1,9 +1,10 @@
-#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+#![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod mkv;
 
 use eframe::egui;
 use mkv::{BatchEvent, MediaFile, TrackKind, TrackSelections};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -41,6 +42,12 @@ struct SoleniaApp {
     status: Option<StatusMessage>,
     log: Vec<String>,
     command_preview: String,
+    remove_first_count: usize,
+    remove_last_count: usize,
+    replace_rules: Vec<ReplaceRule>,
+    insert_rules: Vec<InsertRule>,
+    title_case: bool,
+    repeat_states: HashMap<String, RepeatState>,
 }
 
 impl Default for SoleniaApp {
@@ -61,6 +68,39 @@ impl Default for SoleniaApp {
             status: None,
             log: Vec::new(),
             command_preview: String::new(),
+            remove_first_count: 0,
+            remove_last_count: 0,
+            replace_rules: vec![ReplaceRule::default()],
+            insert_rules: vec![InsertRule::default()],
+            title_case: false,
+            repeat_states: HashMap::new(),
+        }
+    }
+}
+
+#[derive(Clone, Default)]
+struct ReplaceRule {
+    from: String,
+    to: String,
+}
+
+#[derive(Clone)]
+struct InsertRule {
+    text: String,
+    position: usize,
+}
+
+struct RepeatState {
+    pressed_at: f64,
+    last_step: f64,
+    initial_applied: bool,
+}
+
+impl Default for InsertRule {
+    fn default() -> Self {
+        Self {
+            text: String::new(),
+            position: 1,
         }
     }
 }
@@ -72,6 +112,55 @@ struct StatusMessage {
 }
 
 impl SoleniaApp {
+    fn reset_filename_options(&mut self) {
+        self.remove_first_count = 0;
+        self.remove_last_count = 0;
+        self.replace_rules = vec![ReplaceRule::default()];
+        self.insert_rules = vec![InsertRule::default()];
+        self.title_case = false;
+        self.repeat_states.clear();
+        self.apply_filename_rules();
+        for file in &mut self.files {
+            file.filename_width = None;
+        }
+    }
+
+    fn apply_filename_rules(&mut self) {
+        for file in &mut self.files {
+            let original = file
+                .path
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned();
+            let mut output = original;
+            for _ in 0..self.remove_first_count {
+                output = mkv::remove_filename_character(&output, mkv::FilenameEdge::Beginning);
+            }
+            for _ in 0..self.remove_last_count {
+                output = mkv::remove_filename_character(&output, mkv::FilenameEdge::End);
+            }
+            for rule in &self.replace_rules {
+                if !rule.from.is_empty() {
+                    output = mkv::replace_filename_character(&output, &rule.from, &rule.to);
+                }
+            }
+            for rule in &self.insert_rules {
+                if !rule.text.is_empty() {
+                    output = mkv::insert_into_filename(
+                        &output,
+                        &rule.text,
+                        rule.position.saturating_sub(1),
+                    );
+                }
+            }
+            if self.title_case {
+                output = mkv::title_case_filename(&output);
+            }
+            file.output_name = output;
+        }
+    }
+
     fn select_input_folder(&mut self) {
         let Some(folder) = rfd::FileDialog::new()
             .set_title("Select a folder containing MKV files")
@@ -172,6 +261,7 @@ impl SoleniaApp {
                 Ok(BatchEvent::ProbingFinished) => {
                     self.files.sort_by(|left, right| left.path.cmp(&right.path));
                     self.selections = TrackSelections::from_files(&self.files, true);
+                    self.apply_filename_rules();
                     self.probing = false;
                     self.status = Some(StatusMessage {
                         text: format!("Inspected {} MKV file(s).", self.files.len()),
@@ -274,7 +364,8 @@ impl SoleniaApp {
         }
 
         let mut output_paths = std::collections::HashSet::new();
-        for (_, file) in &enabled_files {
+        let mut jobs = Vec::with_capacity(enabled_files.len());
+        for (index, file) in &enabled_files {
             if !mkv::has_selected_tracks(file, &self.selections) {
                 self.status = Some(StatusMessage {
                     text: format!("No selected tracks exist in {}.", file.path.display()),
@@ -301,6 +392,7 @@ impl SoleniaApp {
                         });
                         return;
                     }
+                    jobs.push((*index, file.clone(), output));
                 }
                 Ok(output) => {
                     self.status = Some(StatusMessage {
@@ -334,13 +426,12 @@ impl SoleniaApp {
         self.log.clear();
 
         thread::spawn(move || {
-            for (index, file) in enabled_files {
+            for (index, file, output) in jobs {
                 if worker_cancel.load(Ordering::Relaxed) {
                     let _ = sender.send(BatchEvent::MuxCancelled);
                     break;
                 }
                 let _ = sender.send(BatchEvent::MuxStarted(index));
-                let output = output_folder.join(mkv::normalized_output_name(&file.output_name));
                 let result = mkv::mux_file(&mkvmerge_path, &file, &output, &selections);
                 if sender.send(BatchEvent::FileMuxed(index, result)).is_err() {
                     return;
@@ -354,10 +445,6 @@ impl SoleniaApp {
         let count = self.selections.len(kind);
         ui.horizontal(|ui| {
             ui.heading(kind.display_name());
-            ui.label(format!(
-                "({count} ordered track{} maximum)",
-                if count == 1 { "" } else { "s" }
-            ));
             if ui.small_button("All").clicked() {
                 self.selections.set_all(kind, true);
             }
@@ -406,6 +493,107 @@ impl SoleniaApp {
         let output = output_folder.join(mkv::normalized_output_name(&file.output_name));
         self.command_preview = mkv::command_preview(mkvmerge_path, file, &output, &self.selections);
     }
+}
+
+fn number_stepper(
+    ui: &mut egui::Ui,
+    value: &mut usize,
+    minimum: usize,
+    maximum: usize,
+    id: &str,
+    repeat_states: &mut HashMap<String, RepeatState>,
+) -> bool {
+    let now = ui.input(|input| input.time);
+    let mut changed = false;
+
+    let decrement = ui.small_button("−");
+    let decrement_key = format!("{id}-decrement");
+    if decrement.is_pointer_button_down_on() && !repeat_states.contains_key(&decrement_key) {
+        repeat_states.insert(
+            decrement_key.clone(),
+            RepeatState {
+                pressed_at: now,
+                last_step: now,
+                initial_applied: false,
+            },
+        );
+    }
+    if repeat_states.contains_key(&decrement_key) && ui.input(|input| input.pointer.primary_down())
+    {
+        let state = repeat_states
+            .entry(decrement_key.clone())
+            .or_insert(RepeatState {
+                pressed_at: now,
+                last_step: now,
+                initial_applied: true,
+            });
+        let repeat_interval = if now - state.pressed_at < 0.5 {
+            0.5
+        } else {
+            0.05
+        };
+        if !state.initial_applied || now - state.last_step >= repeat_interval {
+            let old = *value;
+            *value = value.saturating_sub(1).max(minimum);
+            state.last_step = now;
+            state.initial_applied = true;
+            changed |= *value != old;
+        }
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(16));
+    } else if !ui.input(|input| input.pointer.primary_down()) {
+        repeat_states.remove(&decrement_key);
+    }
+
+    changed |= ui
+        .add_sized(
+            [56.0, ui.spacing().interact_size.y],
+            egui::DragValue::new(value)
+                .range(minimum..=maximum)
+                .speed(1),
+        )
+        .changed();
+
+    let increment = ui.small_button("+");
+    let increment_key = format!("{id}-increment");
+    if increment.is_pointer_button_down_on() && !repeat_states.contains_key(&increment_key) {
+        repeat_states.insert(
+            increment_key.clone(),
+            RepeatState {
+                pressed_at: now,
+                last_step: now,
+                initial_applied: false,
+            },
+        );
+    }
+    if repeat_states.contains_key(&increment_key) && ui.input(|input| input.pointer.primary_down())
+    {
+        let state = repeat_states
+            .entry(increment_key.clone())
+            .or_insert(RepeatState {
+                pressed_at: now,
+                last_step: now,
+                initial_applied: true,
+            });
+        let repeat_interval = if now - state.pressed_at < 0.5 {
+            0.5
+        } else {
+            0.05
+        };
+        if !state.initial_applied || now - state.last_step >= repeat_interval {
+            let old = *value;
+            *value = value.saturating_add(1).min(maximum);
+            state.last_step = now;
+            state.initial_applied = true;
+            changed |= *value != old;
+        }
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(16));
+    } else if !ui.input(|input| input.pointer.primary_down()) {
+        repeat_states.remove(&increment_key);
+    }
+
+    changed
 }
 
 impl eframe::App for SoleniaApp {
@@ -479,33 +667,193 @@ impl eframe::App for SoleniaApp {
 
         egui::CentralPanel::default().show(ctx, |ui| {
             ui.heading("Input files and output names");
-            ui.label("Output names are filenames only. The .mkv extension is added when needed.");
+            ui.label("Filename previews update automatically from the rules below. The .mkv extension is added when needed.");
+            ui.label("Source chapters are retained automatically when they exist.");
+            ui.horizontal(|ui| {
+                if ui
+                    .add_enabled(!self.processing, egui::Button::new("Reset"))
+                    .clicked()
+                {
+                    self.reset_filename_options();
+                }
+            });
+
+            let mut rename_changed = false;
+            ui.add_enabled_ui(!self.processing, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label("Remove");
+                    rename_changed |= number_stepper(
+                        ui,
+                        &mut self.remove_first_count,
+                        0,
+                        usize::MAX,
+                        "remove-first",
+                        &mut self.repeat_states,
+                    );
+                    ui.label("first characters");
+                    ui.separator();
+                    ui.label("Remove");
+                    rename_changed |= number_stepper(
+                        ui,
+                        &mut self.remove_last_count,
+                        0,
+                        usize::MAX,
+                        "remove-last",
+                        &mut self.repeat_states,
+                    );
+                    ui.label("last characters");
+                    ui.separator();
+                    rename_changed |= ui.checkbox(&mut self.title_case, "Title Case").changed();
+                });
+
+                ui.collapsing("Replace character rules", |ui| {
+                    let mut remove_rule = None;
+                    for (index, rule) in self.replace_rules.iter_mut().enumerate() {
+                        ui.horizontal(|ui| {
+                            ui.label(format!("{}.", index + 1));
+                            rename_changed |= ui
+                                .add(
+                                    egui::TextEdit::singleline(&mut rule.from)
+                                        .desired_width(24.0)
+                                        .char_limit(1),
+                                )
+                                .changed();
+                            ui.label("with");
+                            rename_changed |= ui
+                                .add(
+                                    egui::TextEdit::singleline(&mut rule.to)
+                                        .desired_width(24.0)
+                                        .char_limit(1),
+                                )
+                                .changed();
+                            if ui.small_button("×").clicked() {
+                                remove_rule = Some(index);
+                            }
+                        });
+                    }
+                    if let Some(index) = remove_rule {
+                        self.replace_rules.remove(index);
+                        if self.replace_rules.is_empty() {
+                            self.replace_rules.push(ReplaceRule::default());
+                        }
+                        rename_changed = true;
+                    }
+                    if ui.small_button("+ Add replacement rule").clicked() {
+                        self.replace_rules.push(ReplaceRule::default());
+                    }
+                });
+
+                ui.collapsing("Insert string rules", |ui| {
+                    let mut remove_rule = None;
+                    for (index, rule) in self.insert_rules.iter_mut().enumerate() {
+                        ui.horizontal(|ui| {
+                            ui.label(format!("{}.", index + 1));
+                            rename_changed |= ui
+                                .add(
+                                    egui::TextEdit::singleline(&mut rule.text)
+                                        .desired_width(140.0),
+                                )
+                                .changed();
+                            ui.label("at character");
+                            rename_changed |= number_stepper(
+                                ui,
+                                &mut rule.position,
+                                1,
+                                usize::MAX,
+                                &format!("insert-position-{index}"),
+                                &mut self.repeat_states,
+                            );
+                            if ui.small_button("×").clicked() {
+                                remove_rule = Some(index);
+                            }
+                        });
+                    }
+                    if let Some(index) = remove_rule {
+                        self.insert_rules.remove(index);
+                        if self.insert_rules.is_empty() {
+                            self.insert_rules.push(InsertRule::default());
+                        }
+                        rename_changed = true;
+                    }
+                    if ui.small_button("+ Add insertion rule").clicked() {
+                        self.insert_rules.push(InsertRule::default());
+                    }
+                });
+            });
+            if rename_changed {
+                self.apply_filename_rules();
+            }
             ui.separator();
 
-            egui::ScrollArea::vertical()
+            egui::ScrollArea::both()
                 .id_salt("files")
                 .max_height(430.0)
                 .show(ui, |ui| {
                     if self.files.is_empty() {
                         ui.label("No inspected files.");
                     } else {
+                        let font = egui::TextStyle::Body.resolve(ui.style());
                         egui::Grid::new("file-grid")
                             .striped(true)
-                            .num_columns(4)
+                            .num_columns(7)
+                            .min_col_width(18.0)
+                            .spacing([4.0, 2.0])
                             .show(ui, |ui| {
-                                ui.strong("Use");
-                                ui.strong("Source");
-                                ui.strong("Tracks");
-                                ui.strong("Output filename");
+                                ui.strong("");
+                                ui.strong("V").on_hover_text("Video Tracks");
+                                ui.strong("A").on_hover_text("Audio Tracks");
+                                ui.strong("S").on_hover_text("Subtitle Tracks");
+                                ui.strong("C").on_hover_text("Chapters");
+                                ui.strong("Filename");
+                                ui.label("");
                                 ui.end_row();
+
                                 for file in &mut self.files {
                                     ui.checkbox(&mut file.enabled, "");
-                                    ui.label(
-                                        file.path.file_name().unwrap_or_default().to_string_lossy(),
+                                    for count in file.track_counts() {
+                                        ui.label(count.to_string());
+                                    }
+
+                                    let natural_width = ui.fonts_mut(|fonts| {
+                                        fonts
+                                            .layout_no_wrap(
+                                                file.output_name.clone(),
+                                                font.clone(),
+                                                egui::Color32::PLACEHOLDER,
+                                            )
+                                            .rect
+                                            .width()
+                                    });
+                                    let natural_width = natural_width.max(80.0) + 18.0;
+                                    let filename_width =
+                                        file.filename_width.unwrap_or(natural_width);
+                                    ui.add_sized(
+                                        [filename_width, ui.spacing().interact_size.y],
+                                        egui::TextEdit::singleline(&mut file.output_name)
+                                            .interactive(false),
                                     )
-                                    .on_hover_text(file.path.display().to_string());
-                                    ui.label(file.track_counts());
-                                    ui.text_edit_singleline(&mut file.output_name);
+                                    .on_hover_text(format!("Source: {}", file.path.display()));
+
+                                    let resize = ui.allocate_response(
+                                        egui::vec2(10.0, ui.spacing().interact_size.y),
+                                        egui::Sense::drag(),
+                                    );
+                                    if resize.hovered() {
+                                        ui.ctx()
+                                            .set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+                                    }
+                                    if resize.double_clicked() {
+                                        file.filename_width = None;
+                                    } else if resize.dragged() {
+                                        file.filename_width = Some(
+                                            (filename_width + resize.drag_delta().x)
+                                                .clamp(60.0, 2000.0),
+                                        );
+                                    }
+                                    ui.painter().line_segment(
+                                        [resize.rect.center_top(), resize.rect.center_bottom()],
+                                        ui.visuals().widgets.inactive.bg_stroke,
+                                    );
                                     ui.end_row();
                                 }
                             });

@@ -31,10 +31,11 @@ The release executable is written to `target\release\Solenia.exe`.
 1. Select a folder containing MKV files.
 2. Select the output folder.
 3. Choose video, audio, and subtitle tracks by their order within each type.
-4. Enable or disable files and edit each output filename.
+4. Enable or disable files and edit each **Filename** field.
 5. Start the batch.
 
 For example, selecting **Audio 2** selects the second audio track in every file
 that has at least two audio tracks. A missing second audio track is skipped
 without affecting subtitle or video selections. Files are processed
-sequentially, and each result is reported in the log.
+sequentially, and each result is reported in the log. Chapters present in each
+source file are retained automatically.
